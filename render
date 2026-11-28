@@ -1,307 +1,490 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-blendFiles=(alias all-scroll cell col-resize context-menu copy crosshair default e-resize grab grabbing help ne-resize nesw-resize no-drop not-allowed n-resize ns-resize nw-resize nwse-resize pointer se-resize s-resize sw-resize text vertical-text w-resize zoom-out)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
+
+shopt -s nullglob
+
+blendFiles=(
+	alias all-scroll cell col-resize context-menu copy crosshair default
+	e-resize grab grabbing help ne-resize nesw-resize no-drop not-allowed
+	n-resize ns-resize nw-resize nwse-resize pointer se-resize s-resize
+	sw-resize text vertical-text w-resize zoom-out
+)
 animatedFiles=(progress wait)
 
-colors=(Orange Orange-Pastel Orange-Dark White Grey-25 Grey-50 Grey-75 Black Blue Blue-Pastel Blue-Dark Green Green-Pastel Green-Dark Yellow Yellow-Pastel Yellow-Dark Pink Pink-Pastel Pink-Dark Purple Purple-Pastel Purple-Dark Red Red-Pastel Red-Dark Mint Cyan Teal)
-values=("100,100,100" "130,100,100" "70,100,100" "200,0,100" "125,0,100" "75,0,100" "50,0,100" "0,0,100" "100,100,200" "130,100,200" "50,150,210" "100,100,155" "130,100,155" "70,130,155" "100,100,120" "130,100,120" "70,100,120" "100,100,265" "130,100,265" "70,100,265" "100,100,245" "130,100,245" "70,100,245" "75,250,280" "100,140,280" "40,250,280" "100,100,170" "100,100,185" "60,120,185")
+colors=(
+	Orange Orange-Pastel Orange-Dark
+	White Grey-25 Grey-50 Grey-75 Black
+	Blue Blue-Pastel Blue-Dark
+	Green Green-Pastel Green-Dark
+	Yellow Yellow-Pastel Yellow-Dark
+	Pink Pink-Pastel Pink-Dark
+	Purple Purple-Pastel Purple-Dark
+	Red Red-Pastel Red-Dark
+	Mint Cyan Teal
+)
+values=(
+	"100,100,100" "130,100,100" "70,100,100"
+	"200,0,100" "125,0,100" "75,0,100" "50,0,100" "0,0,100"
+	"100,100,200" "130,100,200" "50,150,210"
+	"100,100,155" "130,100,155" "70,130,155"
+	"100,100,120" "130,100,120" "70,100,120"
+	"100,100,265" "130,100,265" "70,100,265"
+	"100,100,245" "130,100,245" "70,100,245"
+	"75,250,280" "100,140,280" "40,250,280"
+	"100,100,170" "100,100,185" "60,120,185"
+)
 
-GetHotspot()
-{
-	cursor="$1"
-	resolution="$2"
-	pointer=(6x2 8x3 13x5 17x7 26x11)
-	center=(12x12 16x16 24x24 32x32 48x48)
-	pointers=("alias" "context-menu" "copy" "default" "help" "no-drop" "pointer" "progress" "zoom-out" "zoom-in")
-	isPointer=false
-	
-	for item in "${pointers[@]}"
-	do
-		if [[ "$item" == "$cursor" ]]; then
-			isPointer=true
+RESOLUTIONS=(24 32 48 64 96)
+RESOLUTION="all"
+
+SKIP_BLENDER=false
+CLEAN_FIRST=false
+KEEP_COLORS=false
+COLOR_FILTER="all"
+LOADING_STYLE=""
+JOBS="$(nproc 2>/dev/null || echo 4)"
+
+usage() {
+	cat <<EOF
+Usage: $(basename "$0") [OPTIONS]
+
+Render Blender cursor assets, apply color modulations, and build multi-resolution Xcursor themes.
+
+Options:
+  -c, --colors <list>       Comma-separated list of colors to build (default: all)
+  -r, --resolution <size>   Resolution to build: all (multi-res) | 24 | 32 | 48 | 64 | 96 (default: all)
+  -l, --loading <style>     Loading cursor style: default | flip | circle
+                              default: progress=flip, wait=circle
+                              flip:    use animated flip cursor for all loading cursors
+                              circle:  use three-dot circle cursor for all loading cursors
+  -s, --skip-blender        Skip Blender rendering and reuse existing PNGs in raw/
+      --clean               Remove raw/, colors/, and cursors/ before building
+      --keep-colors         Keep intermediate modulated PNGs in colors/ after building
+  -j, --jobs <N>            Number of parallel jobs (default: $JOBS)
+  -h, --help                Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+		-c|--colors)
+			COLOR_FILTER="${2:?Missing value for $1}"
+			shift 2
+			;;
+		-r|--resolution)
+			RESOLUTION="${2:?Missing value for $1}"
+			shift 2
+			;;
+		-l|--loading)
+			LOADING_STYLE="${2:?Missing value for $1}"
+			shift 2
+			;;
+		-s|--skip-blender)
+			SKIP_BLENDER=true
+			shift
+			;;
+		--clean)
+			CLEAN_FIRST=true
+			shift
+			;;
+		--keep-colors)
+			KEEP_COLORS=true
+			shift
+			;;
+		-j|--jobs)
+			JOBS="${2:?Missing value for $1}"
+			shift 2
+			;;
+		-h|--help)
+			usage
+			exit 0
+			;;
+		*)
+			echo "ERROR: Unknown option: $1" >&2
+			usage >&2
+			exit 1
+			;;
+	esac
+done
+
+check_deps() {
+	local missing=()
+	local deps=(magick xcursorgen)
+	if ! $SKIP_BLENDER; then
+		deps+=(blender)
+	fi
+	for cmd in "${deps[@]}"; do
+		if ! command -v "$cmd" >/dev/null 2>&1; then
+			missing+=("$cmd")
 		fi
 	done
-	
-	if $isPointer; then
+	if [[ ${#missing[@]} -gt 0 ]]; then
+		echo "ERROR: Missing required dependencies: ${missing[*]}" >&2
+		exit 1
+	fi
+}
+
+prompt_loading_style() {
+	if [[ -n "$LOADING_STYLE" ]]; then
+		case "$LOADING_STYLE" in
+			default|flip|circle) return ;;
+			*)
+				echo "ERROR: Invalid --loading value '$LOADING_STYLE'. Use default, flip, or circle." >&2
+				exit 1
+				;;
+		esac
+	fi
+
+	if [[ -t 0 ]]; then
+		echo "> Select loading cursor style:"
+		echo "  1) Default (progress = animated flip, wait = three-dot circle)"
+		echo "  2) Animated flip for all loading cursors"
+		echo "  3) Three-dot circle for all loading cursors"
+		read -rp ">>> [1]: " choice
+		case "${choice:-1}" in
+			1) LOADING_STYLE="default" ;;
+			2) LOADING_STYLE="flip" ;;
+			3) LOADING_STYLE="circle" ;;
+			*)
+				echo "ERROR: Invalid selection '$choice'." >&2
+				exit 1
+				;;
+		esac
+	else
+		LOADING_STYLE="default"
+	fi
+}
+
+get_hotspot() {
+	local cursor="$1"
+	local resolution="$2"
+	local pointers=(alias context-menu copy default help no-drop pointer progress zoom-out zoom-in)
+	local is_pointer=false
+
+	for item in "${pointers[@]}"; do
+		if [[ "$item" == "$cursor" ]]; then
+			is_pointer=true
+			break
+		fi
+	done
+
+	if $is_pointer; then
 		case "$resolution" in
-			24)
-				echo "${pointer[0]}"
-			;;
-			32)
-				echo "${pointer[1]}"
-			;;
-			48)
-				echo "${pointer[2]}"
-			;;
-			64)
-				echo "${pointer[3]}"
-			;;
-			96)
-				echo "${pointer[4]}"
-			;;
+			24) echo "6x2" ;;
+			32) echo "8x3" ;;
+			48) echo "13x5" ;;
+			64) echo "17x7" ;;
+			96) echo "26x11" ;;
 		esac
 	else
 		case "$resolution" in
-			24)
-				echo "${center[0]}"
-			;;
-			32)
-				echo "${center[1]}"
-			;;
-			48)
-				echo "${center[2]}"
-			;;
-			64)
-				echo "${center[3]}"
-			;;
-			96)
-				echo "${center[4]}"
-			;;
+			24) echo "12x12" ;;
+			32) echo "16x16" ;;
+			48) echo "24x24" ;;
+			64) echo "32x32" ;;
+			96) echo "48x48" ;;
 		esac
 	fi
 }
 
-for blendFile in "${blendFiles[@]}"
-do
-	cursor=$blendFile
-	dir="raw/$cursor/"
-	file="96_50_#.png"
-	file2="96_50_1.png"
-	blender -b blender/$cursor.blend -o "$dir/$file" -f 1 -F PNG
-	magick "$dir/$file2" -resize 64x64 "$dir/64_50_1.png"
-	magick "$dir/$file2" -resize 48x48 "$dir/48_50_1.png"
-	magick "$dir/$file2" -resize 32x32 "$dir/32_50_1.png"
-	magick "$dir/$file2" -resize 24x24 "$dir/24_50_1.png"
-done
+render_static_cursor() {
+	local cursor="$1"
+	local dir="raw/$cursor"
+	mkdir -p "$dir"
+	rm -f "$dir"/*.in
 
-for animatedFile in "${animatedFiles[@]}"
-do
-	cursor=$animatedFile
-	dir="raw/$cursor"
-	file="96_16_###.png"
-	blender -b blender/$cursor.blend -o "$dir/$file" -a -F PNG
-	for frame in $dir/*
-	do
-		newFile=$(echo "$frame" | rev | cut -d / -f 1 | rev)
-		iteration=$(echo "$newFile" | cut -d "_" -f 3 | sed "s/.png//g")
-		echo "frame=$frame"
-		echo "iteration=$iteration"
-		magick "$frame" -resize 64x64 "$dir/64_16_$iteration.png"
-		magick "$frame" -resize 48x48 "$dir/48_16_$iteration.png"
-		magick "$frame" -resize 32x32 "$dir/32_16_$iteration.png"
-		magick "$frame" -resize 24x24 "$dir/24_16_$iteration.png"
-	done
-done
+	if ! $SKIP_BLENDER; then
+		echo "  Rendering $cursor..."
+		rm -f "$dir"/*.png
+		blender -b "blender/$cursor.blend" -o "$dir/96_50_#.png" -f 1 -F PNG >/dev/null 2>&1
+		local base="$dir/96_50_1.png"
+		magick "$base" -resize 64x64 "$dir/64_50_1.png"
+		magick "$base" -resize 48x48 "$dir/48_50_1.png"
+		magick "$base" -resize 32x32 "$dir/32_50_1.png"
+		magick "$base" -resize 24x24 "$dir/24_50_1.png"
+		echo "  [done] $cursor"
+	fi
+}
 
-configs=()
-for dir in raw/*
-do
-	cursorName=$(echo "$dir" | rev | cut -d / -f 1 | rev)
-	if [ -d "$dir" ]; then
-		for png in $dir/*
-		do
-			delay=$(echo "$png" | rev | cut -d / -f 1 | rev | cut -d "_" -f 2)
-			
-			if [[ "$png" =~ "24_" ]]; then
-				hotspot=$(GetHotspot "$cursorName" "24")
-				x=$(echo $hotspot | cut -d x -f 1)
-				y=$(echo $hotspot | cut -d x -f 2)
-				echo "24 $x $y $png $delay" >> "$dir/$cursorName-24.in"
-				if [[ ! ${configs[@]} =~ " $cursorName-24.in" ]]; then
-					configs+=("$cursorName-24.in")
-				fi
-			elif [[ "$png" =~ "32_" ]]; then
-				hotspot=$(GetHotspot "$cursorName" "32")
-				x=$(echo $hotspot | cut -d x -f 1)
-				y=$(echo $hotspot | cut -d x -f 2)
-				echo "32 $x $y $png $delay" >> "$dir/$cursorName-32.in"
-				if [[ ! ${configs[@]} =~ " $cursorName-32.in" ]]; then
-					configs+=("$cursorName-32.in")
-				fi
-			elif [[ "$png" =~ "48_" ]]; then
-				hotspot=$(GetHotspot "$cursorName" "48")
-				x=$(echo $hotspot | cut -d x -f 1)
-				y=$(echo $hotspot | cut -d x -f 2)
-				echo "48 $x $y $png $delay" >> "$dir/$cursorName-48.in"
-				if [[ ! ${configs[@]} =~ " $cursorName-48.in" ]]; then
-					configs+=("$cursorName-48.in")
-				fi
-			elif [[ "$png" =~ "64_" ]]; then
-				hotspot=$(GetHotspot "$cursorName" "64")
-				x=$(echo $hotspot | cut -d x -f 1)
-				y=$(echo $hotspot | cut -d x -f 2)
-				echo "64 $x $y $png $delay" >> "$dir/$cursorName-64.in"
-				if [[ ! ${configs[@]} =~ " $cursorName-64.in" ]]; then
-					configs+=("$cursorName-64.in")
-				fi
-			else
-				hotspot=$(GetHotspot "$cursorName" "96")
-				x=$(echo $hotspot | cut -d x -f 1)
-				y=$(echo $hotspot | cut -d x -f 2)
-				echo "96 $x $y $png $delay" >> "$dir/$cursorName-96.in"
-				if [[ ! ${configs[@]} =~ " $cursorName-96.in" ]]; then
-					configs+=("$cursorName-96.in")
-				fi
-			fi
+render_animated_cursor() {
+	local cursor="$1"
+	local dir="raw/$cursor"
+	mkdir -p "$dir"
+	rm -f "$dir"/*.in
+
+	if ! $SKIP_BLENDER; then
+		echo "  Rendering $cursor (animated)..."
+		rm -f "$dir"/*.png
+		blender -b "blender/$cursor.blend" -o "$dir/96_16_###.png" -a -F PNG >/dev/null 2>&1
+		for frame in "$dir"/96_16_*.png; do
+			local filename iteration
+			filename="$(basename "$frame")"
+			iteration="${filename#96_16_}"
+			iteration="${iteration%.png}"
+			magick "$frame" -resize 64x64 "$dir/64_16_$iteration.png"
+			magick "$frame" -resize 48x48 "$dir/48_16_$iteration.png"
+			magick "$frame" -resize 32x32 "$dir/32_16_$iteration.png"
+			magick "$frame" -resize 24x24 "$dir/24_16_$iteration.png"
 		done
+		echo "  [done] $cursor"
+	fi
+}
+
+generate_in_file() {
+	local cursor="$1"
+	local dir="raw/$cursor"
+	local in_file="$dir/$cursor.in"
+	: > "$in_file"
+
+	for res in "${RESOLUTIONS[@]}"; do
+		local hotspot x y
+		hotspot="$(get_hotspot "$cursor" "$res")"
+		x="${hotspot%x*}"
+		y="${hotspot#*x}"
+		for png in "$dir/${res}_"*.png; do
+			local filename rest delay
+			filename="$(basename "$png")"
+			rest="${filename#*_}"
+			delay="${rest%%_*}"
+			echo "$res $x $y $png $delay" >> "$in_file"
+		done
+	done
+}
+
+create_symlinks() {
+	local cdir="$1"
+
+	case "$LOADING_STYLE" in
+		flip)
+			ln -sfn progress "$cdir/wait"
+			;;
+		circle)
+			ln -sfn wait "$cdir/progress"
+			;;
+	esac
+
+	ln -sfn col-resize   "$cdir/ew-resize"
+	ln -sfn all-scroll   "$cdir/move"
+	ln -sfn ns-resize    "$cdir/row-resize"
+	ln -sfn copy         "$cdir/zoom-in"
+	ln -sfn progress     "$cdir/00000000000000020006000e7e9ffc3f"
+	ln -sfn progress     "$cdir/08e8e1c95fe2fc01f976f1e063a24ccd"
+	ln -sfn col-resize   "$cdir/00008160000006810000408080010102"
+	ln -sfn ns-resize    "$cdir/028006030e0e7ebffc7f7070c0600140"
+	ln -sfn not-allowed  "$cdir/03b6e0fcb3499374a867c041f52298f0"
+	ln -sfn copy         "$cdir/1081e37283d90000800003c07f3ef6bf"
+	ln -sfn col-resize   "$cdir/14fef782d02440884392942c11205230"
+	ln -sfn ns-resize    "$cdir/2870a09082c103050810ffdffffe0204"
+	ln -sfn alias        "$cdir/3085a0e285430894940527032f8b26df"
+	ln -sfn progress     "$cdir/3ecb610c1bf2410f44200f48c40d3599"
+	ln -sfn grabbing     "$cdir/4498f0e0c1937ffe01fd06f973665830"
+	ln -sfn help         "$cdir/5c6cd98b3f3ebcb1f9c7f1c204630408"
+	ln -sfn copy         "$cdir/6407b0e94181790501fd1e167b474872"
+	ln -sfn alias        "$cdir/640fb0e74195791501fd1ed57b41487f"
+	ln -sfn grabbing     "$cdir/9081237383d90e509aa00f00170e968f"
+	ln -sfn pointer      "$cdir/9d800788f1b08800ae810202380a0822"
+	ln -sfn alias        "$cdir/a2a266d0498c3104214a47bd64ab0fc8"
+	ln -sfn default      "$cdir/arrow"
+	ln -sfn copy         "$cdir/b66166c04f8c3109214a4fbd64a50fc8"
+	ln -sfn nwse-resize  "$cdir/bd_double_arrow"
+	ln -sfn sw-resize    "$cdir/bottom_left_corner"
+	ln -sfn se-resize    "$cdir/bottom_right_corner"
+	ln -sfn s-resize     "$cdir/bottom_side"
+	ln -sfn nwse-resize  "$cdir/c7088f0f3e6c8088236ef8e1e3e70000"
+	ln -sfn not-allowed  "$cdir/circle"
+	ln -sfn grabbing     "$cdir/closedhand"
+	ln -sfn crosshair    "$cdir/cross"
+	ln -sfn not-allowed  "$cdir/crossed_circle"
+	ln -sfn crosshair    "$cdir/cross_reverse"
+	ln -sfn help         "$cdir/d9ce0ab605698f320427677b458ad60b"
+	ln -sfn crosshair    "$cdir/diamond_cross"
+	ln -sfn help         "$cdir/dnd-ask"
+	ln -sfn copy         "$cdir/dnd-copy"
+	ln -sfn pointer      "$cdir/dnd-link"
+	ln -sfn grabbing     "$cdir/dnd-move"
+	ln -sfn no-drop      "$cdir/dnd-no-drop"
+	ln -sfn grabbing     "$cdir/dnd-none"
+	ln -sfn s-resize     "$cdir/down-arrow"
+	ln -sfn default      "$cdir/draft"
+	ln -sfn default      "$cdir/draft_large"
+	ln -sfn default      "$cdir/draft_small"
+	ln -sfn e-resize     "$cdir/size_hor"
+	ln -sfn nesw-resize  "$cdir/fd_double_arrow"
+	ln -sfn nesw-resize  "$cdir/fcf1c3c7cd4491d801f1e1c78f100000"
+	ln -sfn grabbing     "$cdir/fcf21c00b30f7e3f83fe0dfd12e71cff"
+	ln -sfn all-scroll   "$cdir/fleur"
+	ln -sfn no-drop      "$cdir/forbidden"
+	ln -sfn grab         "$cdir/openhand"
+	ln -sfn progress     "$cdir/half-busy"
+	ln -sfn pointer      "$cdir/hand"
+	ln -sfn pointer      "$cdir/hand1"
+	ln -sfn pointer      "$cdir/hand2"
+	ln -sfn e-resize     "$cdir/h_double_arrow"
+	ln -sfn text         "$cdir/ibeam"
+	ln -sfn w-resize     "$cdir/left-arrow"
+	ln -sfn default      "$cdir/left_ptr"
+	ln -sfn help         "$cdir/left_ptr_help"
+	ln -sfn progress     "$cdir/left_ptr_watch"
+	ln -sfn w-resize     "$cdir/left_side"
+	ln -sfn alias        "$cdir/link"
+	ln -sfn sw-resize    "$cdir/ll_angle"
+	ln -sfn se-resize    "$cdir/lr_angle"
+	ln -sfn n-resize     "$cdir/size_ver"
+	ln -sfn nwse-resize  "$cdir/size_fdiag"
+	ln -sfn default      "$cdir/pencil"
+	ln -sfn cell         "$cdir/plus"
+	ln -sfn pointer      "$cdir/pointing_hand"
+	ln -sfn help         "$cdir/question_arrow"
+	ln -sfn e-resize     "$cdir/right-arrow"
+	ln -sfn pointer      "$cdir/right_ptr"
+	ln -sfn e-resize     "$cdir/right_side"
+	ln -sfn s-resize     "$cdir/sb_down_arrow"
+	ln -sfn col-resize   "$cdir/sb_h_double_arrow"
+	ln -sfn w-resize     "$cdir/sb_left_arrow"
+	ln -sfn e-resize     "$cdir/sb_right_arrow"
+	ln -sfn n-resize     "$cdir/sb_up_arrow"
+	ln -sfn n-resize     "$cdir/sb_v_double_arrow"
+	ln -sfn all-scroll   "$cdir/size_all"
+	ln -sfn nesw-resize  "$cdir/size-bdiag"
+	ln -sfn nwse-resize  "$cdir/size-fdiag"
+	ln -sfn col-resize   "$cdir/size-hor"
+	ln -sfn ns-resize    "$cdir/size-ver"
+	ln -sfn col-resize   "$cdir/split_h"
+	ln -sfn row-resize   "$cdir/split_v"
+	ln -sfn crosshair    "$cdir/target"
+	ln -sfn default      "$cdir/top_left_arrow"
+	ln -sfn nw-resize    "$cdir/top_left_corner"
+	ln -sfn ne-resize    "$cdir/top_right_corner"
+	ln -sfn n-resize     "$cdir/top_side"
+	ln -sfn nw-resize    "$cdir/ul_angle"
+	ln -sfn n-resize     "$cdir/v_double_arrow"
+	ln -sfn wait         "$cdir/watch"
+	ln -sfn help         "$cdir/whats_this"
+}
+
+build_color_theme() {
+	local color="$1"
+	local mod_value="$2"
+	local theme_name="SONDER-$color"
+	if [[ "$RESOLUTION" != "all" ]]; then
+		theme_name="SONDER-$color-$RESOLUTION"
+	fi
+	local theme_dir="cursors/$theme_name"
+	local color_dir="colors/$theme_name"
+
+	echo "> Building theme: $theme_name (modulate: $mod_value)"
+
+	rm -rf "$theme_dir" "$color_dir"
+	mkdir -p "$theme_dir/cursors" "$color_dir"
+
+	cat > "$theme_dir/index.theme" <<EOF
+[Icon Theme]
+Name=$theme_name
+Comment=SONDER Cursors by WOOSAH
+EOF
+
+	for cursor in "${active_cursors[@]}"; do
+		if [[ "$RESOLUTION" == "all" ]]; then
+			cp -a "raw/$cursor" "$color_dir/"
+		else
+			mkdir -p "$color_dir/$cursor"
+			cp -a "raw/$cursor/$cursor.in" "raw/$cursor/${RESOLUTION}_"*.png "$color_dir/$cursor/"
+		fi
+	done
+	for in_file in "$color_dir"/*/*.in; do
+		sed -i "s|raw/|$color_dir/|g" "$in_file"
+	done
+
+	if [[ "$mod_value" != "100,100,100" ]]; then
+		find "$color_dir" -type f -name '*.png' -print0 \
+			| xargs -0 -P "$JOBS" -I {} magick {} -modulate "$mod_value" {}
+	fi
+
+	for in_file in "$color_dir"/*/*.in; do
+		local cursor
+		cursor="$(basename "$in_file" .in)"
+		xcursorgen "$in_file" "$theme_dir/cursors/$cursor"
+	done
+
+	create_symlinks "$theme_dir/cursors"
+
+	if ! $KEEP_COLORS; then
+		rm -rf "$color_dir"
+	fi
+}
+
+case "$RESOLUTION" in
+	all) ;;
+	24|32|48|64|96) RESOLUTIONS=("$RESOLUTION") ;;
+	*)
+		echo "ERROR: Invalid --resolution value '$RESOLUTION'. Use all, 24, 32, 48, 64, or 96." >&2
+		exit 1
+		;;
+esac
+
+check_deps
+prompt_loading_style
+
+if $CLEAN_FIRST; then
+	echo "> Cleaning previous build artifacts..."
+	rm -rf raw colors cursors
+fi
+
+case "$LOADING_STYLE" in
+	flip) active_animated=(progress) ;;
+	circle) active_animated=(wait) ;;
+	*) active_animated=("${animatedFiles[@]}") ;;
+esac
+
+active_cursors=("${blendFiles[@]}" "${active_animated[@]}")
+
+echo "> Preparing raw cursor frames (jobs=$JOBS, skip_blender=$SKIP_BLENDER)..."
+for cursor in "${blendFiles[@]}"; do
+	render_static_cursor "$cursor" &
+	if (( $(jobs -rp | wc -l) >= JOBS )); then
+		wait -n
 	fi
 done
+for cursor in "${active_animated[@]}"; do
+	render_animated_cursor "$cursor" &
+	if (( $(jobs -rp | wc -l) >= JOBS )); then
+		wait -n
+	fi
+done
+wait
 
-iteration=0
-for color in "${colors[@]}"
-do
-	mkdir -p cursors/SONDER-$color-24/cursors
-	echo "[Icon Theme]" >> cursors/SONDER-$color-24/index.theme
-	echo "Name=SONDER-$color" >> cursors/SONDER-$color-24/index.theme
-	echo "Comment=Author WOOSAH" >> cursors/SONDER-$color-24/index.theme
-	mkdir -p cursors/SONDER-$color-32/cursors
-	echo "[Icon Theme]" >> cursors/SONDER-$color-36/index.theme
-	echo "Name=SONDER-$color" >> cursors/SONDER-$color-36/index.theme
-	echo "Comment=Author WOOSAH" >> cursors/SONDER-$color-36/index.theme
-	mkdir -p cursors/SONDER-$color-48/cursors
-	echo "[Icon Theme]" >> cursors/SONDER-$color-48/index.theme
-	echo "Name=SONDER-$color" >> cursors/SONDER-$color-48/index.theme
-	echo "Comment=Author WOOSAH" >> cursors/SONDER-$color-48/index.theme
-	mkdir -p cursors/SONDER-$color-64/cursors
-	echo "[Icon Theme]" >> cursors/SONDER-$color-64/index.theme
-	echo "Name=SONDER-$color" >> cursors/SONDER-$color-64/index.theme
-	echo "Comment=Author WOOSAH" >> cursors/SONDER-$color-64/index.theme
-	mkdir -p cursors/SONDER-$color-96/cursors
-	echo "[Icon Theme]" >> cursors/SONDER-$color-96/index.theme
-	echo "Name=SONDER-$color" >> cursors/SONDER-$color-96/index.theme
-	echo "Comment=Author WOOSAH" >> cursors/SONDER-$color-96/index.theme
-	
-	mkdir -p colors/SONDER-$color
-	cp -rf raw/* colors/SONDER-$color/
-	sed -i "s|raw/|colors/SONDER-$color/|g" colors/SONDER-$color/*/*.in
-	
-	for dir in colors/SONDER-$color/*
-	do
-		for png in $dir/*
-		do
-			if [[ "$png" =~ ".png" ]]; then
-				echo "> Running: magick $png -modulate ${values[$iteration]} $png"
-				magick $png -modulate ${values[$iteration]} $png
-			else
-				echo "> $png is not a .png"
+for cursor in "${active_cursors[@]}"; do
+	generate_in_file "$cursor"
+done
+
+selected_indices=()
+if [[ "$COLOR_FILTER" == "all" ]]; then
+	for i in "${!colors[@]}"; do
+		selected_indices+=("$i")
+	done
+else
+	IFS=',' read -ra requested_colors <<< "$COLOR_FILTER"
+	for req in "${requested_colors[@]}"; do
+		found=false
+		for i in "${!colors[@]}"; do
+			if [[ "${colors[$i]}" == "$req" ]]; then
+				selected_indices+=("$i")
+				found=true
+				break
 			fi
-		done	
+		done
+		if ! $found; then
+			echo "ERROR: Unknown color '$req'. Available: ${colors[*]}" >&2
+			exit 1
+		fi
 	done
+fi
 
-	
-	for config in "${configs[@]}"
-	do
-		resolution=$(echo "$config" | rev | cut -c 4-5 | rev)
-		cursor=$(echo "$config" | rev | cut -c 7- | rev)
-		echo "> Running xcursorgen colors/SONDER-$color/$cursor/$config" "cursors/SONDER-$color-$resolution/cursors/$cursor"
-		xcursorgen "colors/SONDER-$color/$cursor/$config" "cursors/SONDER-$color-$resolution/cursors/$cursor"
-	done
-	
-	iteration=$(bc <<< "$iteration+1")
+for i in "${selected_indices[@]}"; do
+	build_color_theme "${colors[$i]}" "${values[$i]}"
 done
 
-echo "Generating symbolic links..."
-
-for dir in cursors/*
-do
-	ln -s col-resize $dir/cursors/ew-resize
-	ln -s all-scroll $dir/cursors/move
-	ln -s ns-resize $dir/cursors/row-resize
-	ln -s copy $dir/cursors/zoom-in
-	ln -s progress $dir/cursors/00000000000000020006000e7e9ffc3f
-	ln -s progress $dir/cursors/08e8e1c95fe2fc01f976f1e063a24ccd
-	ln -s col-resize $dir/cursors/00008160000006810000408080010102
-	ln -s ns-resize $dir/cursors/028006030e0e7ebffc7f7070c0600140
-	ln -s not-allowed $dir/cursors/03b6e0fcb3499374a867c041f52298f0
-	ln -s copy $dir/cursors/1081e37283d90000800003c07f3ef6bf
-	ln -s col-resize $dir/cursors/14fef782d02440884392942c11205230
-	ln -s ns-resize $dir/cursors/2870a09082c103050810ffdffffe0204
-	ln -s alias $dir/cursors/3085a0e285430894940527032f8b26df
-	ln -s progress $dir/cursors/3ecb610c1bf2410f44200f48c40d3599
-	ln -s grabbing $dir/cursors/4498f0e0c1937ffe01fd06f973665830
-	ln -s help $dir/cursors/5c6cd98b3f3ebcb1f9c7f1c204630408
-	ln -s copy $dir/cursors/6407b0e94181790501fd1e167b474872
-	ln -s alias $dir/cursors/640fb0e74195791501fd1ed57b41487f
-	ln -s grabbing $dir/cursors/9081237383d90e509aa00f00170e968f
-	ln -s pointer $dir/cursors/9d800788f1b08800ae810202380a0822
-	ln -s alias $dir/cursors/a2a266d0498c3104214a47bd64ab0fc8
-	ln -s default $dir/cursors/arrow
-	ln -s copy $dir/cursors/b66166c04f8c3109214a4fbd64a50fc8
-	ln -s nwse-resize $dir/cursors/bd_double_arrow
-	ln -s sw-resize $dir/cursors/bottom_left_corner
-	ln -s se-resize $dir/cursors/bottom_right_corner
-	ln -s s-resize $dir/cursors/bottom_side
-	ln -s nwse-resize $dir/cursors/c7088f0f3e6c8088236ef8e1e3e70000
-	ln -s not-allowed $dir/cursors/circle
-	ln -s grabbing $dir/cursors/closedhand
-	ln -s crosshair $dir/cursors/cross
-	ln -s not-allowed $dir/cursors/crossed_circle
-	ln -s crosshair $dir/cursors/cross_reverse
-	ln -s help $dir/cursors/d9ce0ab605698f320427677b458ad60b
-	ln -s crosshair $dir/cursors/diamond_cross
-	ln -s help $dir/cursors/dnd-ask
-	ln -s copy $dir/cursors/dnd-copy
-	ln -s pointer $dir/cursors/dnd-link
-	ln -s grabbing $dir/cursors/dnd-move
-	ln -s no-drop $dir/cursors/dnd-no-drop
-	ln -s grabbing $dir/cursors/dnd-none
-	ln -s s-resize $dir/cursors/down-arrow
-	ln -s default $dir/cursors/draft
-	ln -s default $dir/cursors/draft_large
-	ln -s default $dir/cursors/draft_small
-	ln -s e-resize $dir/cursors/size_hor
-	ln -s nesw-resize $dir/cursors/fd_double_arrow
-	ln -s nesw-resize $dir/cursors/fcf1c3c7cd4491d801f1e1c78f100000
-	ln -s grabbing $dir/cursors/fcf21c00b30f7e3f83fe0dfd12e71cff
-	ln -s all-scroll $dir/cursors/fleur
-	ln -s no-drop $dir/cursors/forbidden
-	ln -s grab $dir/cursors/openhand
-	ln -s progress $dir/cursors/half-busy
-	ln -s pointer $dir/cursors/hand
-	ln -s pointer $dir/cursors/hand1
-	ln -s pointer $dir/cursors/hand2
-	ln -s e-resize $dir/cursors/h_double_arrow
-	ln -s text $dir/cursors/ibeam
-	ln -s w-resize $dir/cursors/left-arrow
-	ln -s default $dir/cursors/left_ptr
-	ln -s help $dir/cursors/left_ptr_help
-	ln -s progress $dir/cursors/left_ptr_watch
-	ln -s w-resize $dir/cursors/left_side
-	ln -s alias $dir/cursors/link
-	ln -s sw-resize $dir/cursors/ll_angle
-	ln -s se-resize $dir/cursors/lr_angle
-	ln -s n-resize $dir/cursors/size_ver
-	ln -s nwse-resize $dir/cursors/size_fdiag
-	ln -s default $dir/cursors/pencil
-	ln -s cell $dir/cursors/plus
-	ln -s pointer $dir/cursors/pointing_hand
-	ln -s help $dir/cursors/question_arrow
-	ln -s e-resize $dir/cursors/right-arrow
-	ln -s pointer $dir/cursors/right_ptr
-	ln -s e-resize $dir/cursors/right_side
-	ln -s s-resize $dir/cursors/sb_down_arrow
-	ln -s col-resize $dir/cursors/sb_h_double_arrow
-	ln -s w-resize $dir/cursors/sb_left_arrow
-	ln -s e-resize $dir/cursors/sb_right_arrow
-	ln -s n-resize $dir/cursors/sb_up_arrow
-	ln -s n-resize $dir/cursors/sb_v_double_arrow
-	ln -s all-scroll $dir/cursors/size_all
-	ln -s default $dir/cursors/size-bdiag
-	ln -s default $dir/cursors/size-fdiag
-	ln -s default $dir/cursors/size-hor
-	ln -s default $dir/cursors/size-ver
-	ln -s col-resize $dir/cursors/split_h
-	ln -s row-resize $dir/cursors/split_v
-	ln -s crosshair $dir/cursors/target
-	ln -s default $dir/cursors/top_left_arrow
-	ln -s nw-resize $dir/cursors/top_left_corner
-	ln -s ne-resize $dir/cursors/top_right_corner
-	ln -s n-resize $dir/cursors/top_side
-	ln -s nw-resize $dir/cursors/ul_angle
-	ln -s n-resize $dir/cursors/v_double_arrow
-	ln -s wait $dir/cursors/watch
-	ln -s help $dir/cursors/whats_this
-done
-
-echo "> DONE!"
-
+echo "> DONE! Built ${#selected_indices[@]} theme(s) in cursors/ (loading style: $LOADING_STYLE)."

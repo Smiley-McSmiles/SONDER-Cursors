@@ -1,38 +1,307 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-installDir=/usr/share/icons/
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
 
-echo "> Please select the resolution you'd like to install:"
-echo ""
-echo "1) 24px"
-echo "2) 32px"
-echo "3) 48px"
-echo "4) 64px"
-echo "5) 96px"
-read -p ">>> " resolution
+shopt -s nullglob
 
-case "$resolution" in
-    1)
-		sudo rm -rf $installDir/SONDER-*
-        sudo cp -rf cursors/*24 $installDir
-    ;;
-    2)
-		sudo rm -rf $installDir/SONDER-*
-        sudo cp -rf cursors/*32 $installDir
-    ;;
-    3)
-		sudo rm -rf $installDir/SONDER-*
-        sudo cp -rf cursors/*48 $installDir
-    ;;
-    4)
-		sudo rm -rf $installDir/SONDER-*
-        sudo cp -rf cursors/*64 $installDir
-    ;;
-    5)
-		sudo rm -rf $installDir/SONDER-*
-        sudo cp -rf cursors/*96 $installDir
-    ;;
-    *)
-        echo "> ERROR, unknown option!"
-    ;;
-esac
+TARGET_MODE=""
+RESOLUTION=""
+COLOR_FILTER=""
+LOADING_STYLE=""
+UNINSTALL=false
+
+usage() {
+	cat <<EOF
+Usage: $(basename "$0") [OPTIONS]
+
+Install or uninstall SONDER cursor themes built in cursors/.
+
+Options:
+      --local               Install to \${XDG_DATA_HOME:-\$HOME/.local/share}/icons (no sudo)
+      --system              Install to /usr/share/icons (uses sudo if needed)
+  -r, --resolution <size>   Cursor resolution: all (multi-res) | 24 | 32 | 48 | 64 | 96
+  -c, --colors <list>       Comma-separated list of colors to install, or 'all' (default: all)
+  -l, --loading <style>     Loading cursor style: default | flip | circle
+                              default: keep theme's built progress & wait cursors
+                              flip:    use animated flip cursor for all loading cursors
+                              circle:  use three-dot circle cursor for all loading cursors
+      --uninstall           Remove installed SONDER-* cursor themes from target directory
+  -h, --help                Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+		--local)
+			TARGET_MODE="local"
+			shift
+			;;
+		--system)
+			TARGET_MODE="system"
+			shift
+			;;
+		-r|--resolution)
+			RESOLUTION="${2:?Missing value for $1}"
+			shift 2
+			;;
+		-c|--colors)
+			COLOR_FILTER="${2:?Missing value for $1}"
+			shift 2
+			;;
+		-l|--loading)
+			LOADING_STYLE="${2:?Missing value for $1}"
+			shift 2
+			;;
+		--uninstall)
+			UNINSTALL=true
+			shift
+			;;
+		-h|--help)
+			usage
+			exit 0
+			;;
+		*)
+			echo "ERROR: Unknown option: $1" >&2
+			usage >&2
+			exit 1
+			;;
+	esac
+done
+
+# Interactive prompts when options are not supplied
+if [[ -z "$TARGET_MODE" ]]; then
+	if [[ -t 0 ]]; then
+		echo "> Select install location:"
+		echo "  1) Current user (~/.local/share/icons) [recommended]"
+		echo "  2) System-wide (/usr/share/icons, requires sudo)"
+		read -rp ">>> [1]: " choice
+		case "${choice:-1}" in
+			1) TARGET_MODE="local" ;;
+			2) TARGET_MODE="system" ;;
+			*)
+				echo "ERROR: Invalid selection '$choice'." >&2
+				exit 1
+				;;
+		esac
+	else
+		TARGET_MODE="local"
+	fi
+fi
+
+if [[ "$TARGET_MODE" == "local" ]]; then
+	INSTALL_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons"
+	RUN_AS=()
+else
+	INSTALL_DIR="/usr/share/icons"
+	if [[ $EUID -ne 0 ]]; then
+		RUN_AS=(sudo)
+	else
+		RUN_AS=()
+	fi
+fi
+
+if $UNINSTALL; then
+	echo "> Removing SONDER-* themes from $INSTALL_DIR..."
+	"${RUN_AS[@]}" rm -rf "$INSTALL_DIR"/SONDER-*
+	echo "> Uninstall complete."
+	exit 0
+fi
+
+if [[ -z "$RESOLUTION" ]]; then
+	if [[ -t 0 ]]; then
+		echo "> Select cursor resolution to install:"
+		echo "  1) Multi-resolution (24, 32, 48, 64, 96px) [recommended]"
+		echo "  2) 24px"
+		echo "  3) 32px"
+		echo "  4) 48px"
+		echo "  5) 64px"
+		echo "  6) 96px"
+		read -rp ">>> [1]: " choice
+		case "${choice:-1}" in
+			1) RESOLUTION="all" ;;
+			2) RESOLUTION="24" ;;
+			3) RESOLUTION="32" ;;
+			4) RESOLUTION="48" ;;
+			5) RESOLUTION="64" ;;
+			6) RESOLUTION="96" ;;
+			*)
+				echo "ERROR: Invalid selection '$choice'." >&2
+				exit 1
+				;;
+		esac
+	else
+		RESOLUTION="all"
+	fi
+else
+	case "$RESOLUTION" in
+		all|24|32|48|64|96) ;;
+		*)
+			echo "ERROR: Invalid --resolution value '$RESOLUTION'. Use all, 24, 32, 48, 64, or 96." >&2
+			exit 1
+			;;
+	esac
+fi
+
+collect_available_themes() {
+	available_themes=()
+	if [[ "$RESOLUTION" == "all" ]]; then
+		for theme in cursors/SONDER-*; do
+			[[ -d "$theme" ]] || continue
+			case "$theme" in
+				*-24|*-32|*-48|*-64|*-96) ;;
+				*) available_themes+=("$theme") ;;
+			esac
+		done
+	else
+		for theme in cursors/SONDER-*-"$RESOLUTION"; do
+			[[ -d "$theme" ]] || continue
+			available_themes+=("$theme")
+		done
+	fi
+}
+
+collect_available_themes
+if [[ ${#available_themes[@]} -eq 0 ]]; then
+	if [[ -d raw/default ]]; then
+		echo "> No built themes for resolution '$RESOLUTION' in cursors/; building from raw/..."
+		./render --skip-blender --resolution "$RESOLUTION" --colors "${COLOR_FILTER:-all}" --loading "${LOADING_STYLE:-default}"
+		collect_available_themes
+	fi
+fi
+if [[ ${#available_themes[@]} -eq 0 ]]; then
+	echo "ERROR: No built cursor themes found in cursors/ for resolution '$RESOLUTION'. Run './render -r $RESOLUTION' first." >&2
+	exit 1
+fi
+
+if [[ -z "$COLOR_FILTER" ]]; then
+	if [[ -t 0 ]]; then
+		echo "> Select colors to install:"
+		echo "  1) All built themes (${#available_themes[@]})"
+		echo "  2) Specific color(s) (comma-separated, e.g. Orange,Blue,White)"
+		read -rp ">>> [1]: " choice
+		case "${choice:-1}" in
+			1) COLOR_FILTER="all" ;;
+			2)
+				read -rp "> Enter color name(s): " COLOR_FILTER
+				;;
+			*)
+				echo "ERROR: Invalid selection '$choice'." >&2
+				exit 1
+				;;
+		esac
+	else
+		COLOR_FILTER="all"
+	fi
+fi
+
+if [[ -z "$LOADING_STYLE" ]]; then
+	if [[ -t 0 ]]; then
+		echo "> Select loading cursor style:"
+		echo "  1) Keep theme default"
+		echo "  2) Animated flip for all loading cursors"
+		echo "  3) Three-dot circle for all loading cursors"
+		read -rp ">>> [1]: " choice
+		case "${choice:-1}" in
+			1) LOADING_STYLE="default" ;;
+			2) LOADING_STYLE="flip" ;;
+			3) LOADING_STYLE="circle" ;;
+			*)
+				echo "ERROR: Invalid selection '$choice'." >&2
+				exit 1
+				;;
+		esac
+	else
+		LOADING_STYLE="default"
+	fi
+else
+	case "$LOADING_STYLE" in
+		default|flip|circle) ;;
+		*)
+			echo "ERROR: Invalid --loading value '$LOADING_STYLE'. Use default, flip, or circle." >&2
+			exit 1
+			;;
+	esac
+fi
+
+themes_to_install=()
+if [[ "$COLOR_FILTER" == "all" ]]; then
+	themes_to_install=("${available_themes[@]}")
+else
+	IFS=',' read -ra requested <<< "$COLOR_FILTER"
+	for color in "${requested[@]}"; do
+		matched=false
+		for theme in "${available_themes[@]}"; do
+			theme_name="$(basename "$theme")"
+			expected_name="SONDER-$color"
+			if [[ "$RESOLUTION" != "all" ]]; then
+				expected_name="SONDER-$color-$RESOLUTION"
+			fi
+			if [[ "$theme_name" == "$expected_name" || "$theme_name" == "$color" ]]; then
+				themes_to_install+=("$theme")
+				matched=true
+				break
+			fi
+		done
+		if ! $matched && [[ -d raw/default ]]; then
+			echo "> Building missing theme for '$color' (resolution: $RESOLUTION) from raw/..."
+			./render --skip-blender --resolution "$RESOLUTION" --colors "$color" --loading "${LOADING_STYLE:-default}"
+			collect_available_themes
+			for theme in "${available_themes[@]}"; do
+				theme_name="$(basename "$theme")"
+				expected_name="SONDER-$color"
+				if [[ "$RESOLUTION" != "all" ]]; then
+					expected_name="SONDER-$color-$RESOLUTION"
+				fi
+				if [[ "$theme_name" == "$expected_name" || "$theme_name" == "$color" ]]; then
+					themes_to_install+=("$theme")
+					matched=true
+					break
+				fi
+			done
+		fi
+		if ! $matched; then
+			echo "ERROR: Theme for '$color' not found in cursors/." >&2
+			exit 1
+		fi
+	done
+fi
+
+apply_loading_override() {
+	local cdir="$1"
+	case "$LOADING_STYLE" in
+		flip)
+			if [[ -L "$cdir/progress" ]]; then
+				echo "WARNING: '$cdir/progress' is already a symlink; re-run './render --skip-blender --loading flip' to restore the flip cursor." >&2
+			else
+				"${RUN_AS[@]}" ln -sfn progress "$cdir/wait"
+			fi
+			;;
+		circle)
+			if [[ -L "$cdir/wait" ]]; then
+				echo "WARNING: '$cdir/wait' is already a symlink; re-run './render --skip-blender --loading circle' to restore the circle cursor." >&2
+			else
+				"${RUN_AS[@]}" ln -sfn wait "$cdir/progress"
+			fi
+			;;
+	esac
+}
+
+"${RUN_AS[@]}" mkdir -p "$INSTALL_DIR"
+
+existing_sonder=("$INSTALL_DIR"/SONDER-*)
+if [[ ${#existing_sonder[@]} -gt 0 ]]; then
+	echo "> Removing existing SONDER-* themes from $INSTALL_DIR..."
+	"${RUN_AS[@]}" rm -rf "${existing_sonder[@]}"
+fi
+
+for theme in "${themes_to_install[@]}"; do
+	theme_name="$(basename "$theme")"
+	dest="$INSTALL_DIR/$theme_name"
+	echo "> Installing $theme_name -> $dest"
+	"${RUN_AS[@]}" cp -a "$theme" "$dest"
+	apply_loading_override "$dest/cursors"
+done
+
+echo "> DONE! Installed ${#themes_to_install[@]} theme(s) to $INSTALL_DIR (loading style: $LOADING_STYLE)."
